@@ -40,6 +40,9 @@ def checkpoint_dtypes(model_dir: str) -> dict:
 
 
 def _upcast_linear_forward(self, x):
+    # fp32 compute: a stray half-precision activation is promoted too (an fp32 model would never produce one).
+    if x.dtype in (torch.bfloat16, torch.float16):
+        x = x.float()
     w = self.weight.to(x.dtype)
     return F.linear(x, w, None if self.bias is None else self.bias.to(x.dtype))
 
