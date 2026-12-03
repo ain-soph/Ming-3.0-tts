@@ -1,3 +1,15 @@
+> **ain-soph fork, branch `serving`.** Changes for fp32 fine-tuning and inference of Ming-3.0-tts(-tiny) on Apple
+> Silicon (torch MPS) and CPU, where `fla`/Triton kernels are unavailable. All are opt-in or fall back automatically;
+> upstream behaviour is unchanged by default.
+> - `ming_tiny/fla_torch.py` + `fla_shim.py`: pure-torch KDA / ShortConvolution / gated RMSNorm / simple_gla (chunk 16,
+>   fp32-safe), used when `fla` is missing or `MING_FLA_BACKEND=torch`.
+> - `ming_tiny/storage.py`: bf16 weight storage with fp32 compute for frozen released-bf16 linears (`bf16_storage_loading`),
+>   fp32 rebuild of checkpoint-absent buffers.
+> - MoE `train_moe_sorted`: sort+slice training path, bitwise equal to the mask loop.
+> - `sft/model.py` `DenseSFT(shape_bucket=64)` + `fm/CFM.py` `loss_rows`: bounded input shapes for the MPS graph cache
+>   (the per-shape cache otherwise grows without bound); loss and gradients unchanged up to fp32 reduction order.
+> Tests: `MING_FLA_BACKEND=torch python -m pytest ming_tiny/tests`.
+
 <h1 align="center">
   <img src="./figures/ant-bailing.png" width="60" alt="Ming-3.0-tts Logo" align="middle" />
   Ming-3.0-tts
