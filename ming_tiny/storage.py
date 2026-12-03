@@ -39,12 +39,30 @@ def checkpoint_dtypes(model_dir: str) -> dict:
     return out
 
 
+class _UpcastLinearFn(torch.autograd.Function):
+    """y = x @ w.float().T + b with a FROZEN bf16 weight; saves the bf16 tensor (not an fp32 copy) for backward.
+    Forward and dx are the same ops as F.linear on the fp32 upcast, hence bitwise equal."""
+
+    @staticmethod
+    def forward(ctx, x, w, b):
+        ctx.save_for_backward(w)
+        return F.linear(x, w.to(x.dtype), b)
+
+    @staticmethod
+    def backward(ctx, g):
+        (w,) = ctx.saved_tensors
+        gx = g @ w.to(g.dtype) if ctx.needs_input_grad[0] else None
+        return gx, None, None
+
+
 def _upcast_linear_forward(self, x):
     # fp32 compute: a stray half-precision activation is promoted too (an fp32 model would never produce one).
     if x.dtype in (torch.bfloat16, torch.float16):
         x = x.float()
-    w = self.weight.to(x.dtype)
-    return F.linear(x, w, None if self.bias is None else self.bias.to(x.dtype))
+    b = None if self.bias is None else self.bias.to(x.dtype)
+    if torch.is_grad_enabled() and x.requires_grad and not self.weight.requires_grad:
+        return _UpcastLinearFn.apply(x, self.weight, b)
+    return F.linear(x, self.weight.to(x.dtype), b)
 
 
 def mark_bf16_linear(module: nn.Linear) -> None:
@@ -52,7 +70,7 @@ def mark_bf16_linear(module: nn.Linear) -> None:
     module._ming_bf16_storage = True
 
 
-def apply_bf16_storage(model: nn.Module, model_dir: str, *, verify: bool = True) -> dict:
+def apply_bf16_storage(model: nn.Module, model_dir: str, *, verify: bool = True, exclude_prefixes=()) -> dict:
     """Convert an fp32-or-bf16-loaded model in place: Linear weights that are BF16 in the checkpoint -> bf16 storage
     with upcast forward; every other parameter/buffer -> fp32 (released F32 tensors re-read exactly from disk)."""
     from safetensors import safe_open
@@ -61,7 +79,8 @@ def apply_bf16_storage(model: nn.Module, model_dir: str, *, verify: bool = True)
     stats = {"linear_bf16": 0, "linear_bf16_params": 0, "fp32_from_ckpt": 0, "other_fp32": 0}
     linear_weights = set()
     for name, mod in model.named_modules():
-        if isinstance(mod, nn.Linear) and dtypes.get(f"{name}.weight") == "BF16":
+        if isinstance(mod, nn.Linear) and dtypes.get(f"{name}.weight") == "BF16" and \
+                not any(name == p or name.startswith(p + ".") for p in exclude_prefixes):
             w = mod.weight.data
             wb = w.to(torch.bfloat16)
             if verify and w.dtype != torch.bfloat16 and not torch.equal(wb.float(), w.float()):

@@ -216,3 +216,45 @@ def test_shim_registers_fla():
         for k in [k for k in list(sys.modules) if k == "fla" or k.startswith("fla.")]:
             sys.modules.pop(k)
         sys.modules.update(saved)
+
+
+def test_block_schur_inverse_matches_solve():
+    L = torch.randn(3, 5, 16, 16, dtype=torch.float64).tril(-1) * 0.3
+    eye = torch.eye(16, dtype=torch.float64)
+    ref = torch.linalg.solve_triangular(eye + L, eye.expand_as(L), upper=False, unitriangular=True)
+    assert torch.allclose(ft._tri_inverse_unit_lower(L), ref, atol=1e-12)
+    L7 = L[..., :7, :7]
+    ref7 = torch.linalg.solve_triangular(torch.eye(7, dtype=torch.float64) + L7, torch.eye(7, dtype=torch.float64).expand_as(L7),
+                                         upper=False, unitriangular=True)
+    assert torch.allclose(ft._tri_inverse_unit_lower(L7), ref7, atol=1e-12)
+
+
+def test_kda_large_grad_finite_default_chunk():
+    q, k, v, graw, beta, A_log, dt_bias = make_inputs(T=128, K=32, V=32)
+    graw = graw + 20
+    for x in (q, k, v, graw):
+        x.requires_grad_(True)
+    o, _ = ft.chunk_kda(q, k, v, graw, beta, use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, A_log=A_log,
+                       dt_bias=dt_bias, safe_gate=True, lower_bound=-5.0)
+    (o * 1e15).sum().backward()
+    assert all(torch.isfinite(x.grad).all() for x in (q, k, v, graw))
+
+
+def test_upcast_linear_bitwise_and_saves_bf16():
+    from ming_tiny.storage import mark_bf16_linear
+    lin = torch.nn.Linear(64, 32, bias=False)
+    w = lin.weight.data.to(torch.bfloat16)
+    ref = torch.nn.Linear(64, 32, bias=False)
+    ref.weight.data = w.float()
+    ref.weight.requires_grad_(False)
+    lin.weight = torch.nn.Parameter(w, requires_grad=False)
+    mark_bf16_linear(lin)
+    x = torch.randn(5, 64, requires_grad=True)
+    x2 = x.detach().clone().requires_grad_(True)
+    saved = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: saved.append((tuple(t.shape), t.dtype)) or t, lambda t: t):
+        y = lin(x)
+    y.square().sum().backward()
+    ref(x2).square().sum().backward()
+    assert torch.equal(y, ref(x2)) and torch.equal(x.grad, x2.grad)
+    assert ((32, 64), torch.bfloat16) in saved and ((32, 64), torch.float32) not in saved

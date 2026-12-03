@@ -164,20 +164,33 @@ def kda_gate(g: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor | None 
     return lower_bound * torch.sigmoid(a * g)
 
 
+def _unit_lower_inv_pow2(M: torch.Tensor) -> torch.Tensor:
+    """Exact block-Schur inverse of a unit lower-triangular [..., n, n] matrix, n a power of two (batched matmuls only):
+    [[A, 0], [C, D]]^-1 = [[A^-1, 0], [-D^-1 C A^-1, D^-1]], both halves inverted in one recursive call."""
+    n = M.shape[-1]
+    if n == 1:
+        return torch.ones_like(M)
+    h = n // 2
+    inv = _unit_lower_inv_pow2(torch.stack([M[..., :h, :h], M[..., h:, h:]]))
+    iA, iD = inv[0], inv[1]
+    low = -(iD @ M[..., h:, :h] @ iA)
+    top = torch.cat([iA, torch.zeros_like(iA)], dim=-1)
+    return torch.cat([top, torch.cat([low, iD], dim=-1)], dim=-2)
+
+
 def _tri_inverse_unit_lower(L: torch.Tensor) -> torch.Tensor:
-    """(I + L)^-1 for strictly lower-triangular L of shape [..., n, n] (forward substitution, autograd-safe)."""
+    """(I + L)^-1 for strictly lower-triangular L of shape [..., n, n] (autograd-safe, MPS-friendly)."""
     n = L.shape[-1]
     eye = torch.eye(n, dtype=L.dtype, device=L.device)
-    try:
-        return torch.linalg.solve_triangular(eye + L, eye.expand_as(L), upper=False, unitriangular=True)
-    except (RuntimeError, NotImplementedError):
-        rows = []
-        for i in range(n):
-            r = eye[i].expand(L.shape[:-2] + (n,))
-            if i:
-                r = r - torch.einsum("...j,...jk->...k", L[..., i, :i], torch.stack(rows, dim=-2))
-            rows.append(r)
-        return torch.stack(rows, dim=-2)
+    if n & (n - 1) == 0:
+        return _unit_lower_inv_pow2(eye + L)
+    rows = []
+    for i in range(n):   # forward substitution for non power-of-two sizes
+        r = eye[i].expand(L.shape[:-2] + (n,))
+        if i:
+            r = r - torch.einsum("...j,...jk->...k", L[..., i, :i], torch.stack(rows, dim=-2))
+        rows.append(r)
+    return torch.stack(rows, dim=-2)
 
 
 def _kda_recurrent(q, k, v, g, beta, S):
@@ -234,8 +247,7 @@ def chunk_kda(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor
     """Torch KDA. Shapes as fla: q,k,g [B,T,H,K], v [B,T,H,V], beta [B,T,H], state [B,H,K,V].
 
     mode: "auto" (recurrent for T <= 4, else chunked), "chunk", "recurrent". All modes compute the same function.
-    chunk_size defaults to 16, or 32 when the gate is bounded (lower_bound set): every intra-chunk exponent then
-    stays within +-(|lower_bound| * chunk_size / 2) <= 80 in float32.
+    chunk_size defaults to 16: with the bounded gate every intra-chunk exponent stays within +-40 in float32.
     """
     if cu_seqlens is not None:   # varlen packing (B == 1): independent sequences, one state row each
         if q.shape[0] != 1:
@@ -270,7 +282,9 @@ def chunk_kda(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor
         o, S = _kda_recurrent(q, k, v, g, beta, S)
     else:
         if chunk_size is None:
-            chunk_size = 32 if (lower_bound is not None and abs(lower_bound) <= 5.0) else 16
+            # 16: every intra-chunk exponent stays within +-|lower_bound| * 8 = 40 (fp32-safe also for large
+            # upstream gradients; 32 overflowed d(k_pos) at grad scale 1e5 in agy's CPU check).
+            chunk_size = 16
         BT = chunk_size
         pad = (-T) % BT
         if pad:   # padded steps: no decay (g=0), no write (k=0, beta=0), no read (q=0)
