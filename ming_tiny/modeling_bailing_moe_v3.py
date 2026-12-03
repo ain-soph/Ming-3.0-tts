@@ -795,7 +795,27 @@ class BailingMoeV3SparseMoeBlock(nn.Module):
             # Original per-expert loop (kept for fallback and numerical-alignment checks).
             hidden_states_flat = hidden_states.view(-1, hidden_states.shape[-1])
             flat_topk_idx = topk_idx.view(-1)
-            if self.training:
+            if self.training and getattr(self, "train_moe_sorted", False):
+                # ain-soph fork: sort+slice training path. Same per-expert GEMM inputs in the same (stable) token
+                # order as the mask loop below, hence bitwise-equal outputs and grads; one host sync per layer instead
+                # of 128, and experts that receive no token are not called (their weights get no grad at all, so
+                # post-accumulate-grad optimizer hooks never fire for them).
+                k = self.num_experts_per_tok
+                order = flat_topk_idx.argsort(stable=True)
+                counts = torch.bincount(flat_topk_idx, minlength=len(self.experts)).tolist()
+                # gather from the repeated rows (not hidden_states_flat[order // k]): the backward then sums the k
+                # copies inside repeat_interleave's backward exactly as the mask loop does (bitwise-equal dx)
+                xs = hidden_states_flat.repeat_interleave(k, dim=0)[order]
+                outs, s = [], 0
+                for i, c in enumerate(counts):
+                    if c:
+                        outs.append(self.experts[i](xs[s:s + c]))
+                        s += c
+                ys = torch.cat(outs, dim=0)
+                y = ys.new_empty(ys.shape).index_copy(0, order, ys)
+                y = (y.view(*topk_weight.shape, -1) * topk_weight.unsqueeze(-1)).sum(dim=1)
+                y = y.to(hidden_states_flat.dtype).view(bsz, seq_len, h)
+            elif self.training:
                 hidden_states_flat = hidden_states_flat.repeat_interleave(self.num_experts_per_tok, dim=0)
                 y = torch.empty_like(hidden_states_flat)
                 for i, expert in enumerate(self.experts):
