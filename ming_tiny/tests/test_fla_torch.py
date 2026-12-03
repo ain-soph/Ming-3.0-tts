@@ -181,3 +181,38 @@ def test_gated_rmsnorm():
     x, g = torch.randn(3, 5, 8, dtype=torch.float64), torch.randn(3, 5, 8, dtype=torch.float64)
     ref = x / torch.sqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * n.weight * torch.sigmoid(g)
     assert torch.allclose(n(x, g), ref, atol=1e-12)
+
+
+def test_varlen_matches_separate_sequences():
+    q, k, v, graw, beta, A_log, dt_bias = make_inputs(B=1, T=90, dtype=torch.float64)
+    kw = dict(use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, A_log=A_log, dt_bias=dt_bias, safe_gate=True,
+              lower_bound=-5.0, output_final_state=True)
+    cu = torch.tensor([0, 33, 90])
+    o, S = ft.chunk_kda(q, k, v, graw, beta, cu_seqlens=cu, **kw)
+    o1, S1 = ft.chunk_kda(q[:, :33], k[:, :33], v[:, :33], graw[:, :33], beta[:, :33], **kw)
+    o2, S2 = ft.chunk_kda(q[:, 33:], k[:, 33:], v[:, 33:], graw[:, 33:], beta[:, 33:], **kw)
+    assert torch.allclose(o, torch.cat([o1, o2], 1), atol=1e-12) and torch.allclose(S, torch.cat([S1, S2], 0), atol=1e-12)
+    conv = ft.ShortConvolution(6, 4).double()
+    x = torch.randn(1, 90, 6, dtype=torch.float64)
+    y, c = conv(x, cu_seqlens=cu, output_final_state=True)
+    y1, c1 = conv(x[:, :33], output_final_state=True)
+    y2, c2 = conv(x[:, 33:], output_final_state=True)
+    assert torch.allclose(y, torch.cat([y1, y2], 1)) and torch.allclose(c, torch.cat([c1, c2], 0))
+
+
+def test_shim_registers_fla():
+    import sys
+    from ming_tiny import fla_shim
+    saved = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "fla" or k.startswith("fla.")}
+    try:
+        assert fla_shim.install(force=True)
+        from fla.modules import ShortConvolution  # noqa: F401
+        from fla.ops.kda import chunk_kda
+        from fla.ops.simple_gla.chunk import chunk_simple_gla  # noqa: F401
+        from fla.ops.utils.index import prepare_cu_seqlens_from_mask
+        assert chunk_kda is ft.chunk_kda
+        assert prepare_cu_seqlens_from_mask(torch.tensor([[1, 1, 0], [1, 1, 1]])).tolist() == [0, 2, 5]
+    finally:
+        for k in [k for k in list(sys.modules) if k == "fla" or k.startswith("fla.")]:
+            sys.modules.pop(k)
+        sys.modules.update(saved)

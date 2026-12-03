@@ -62,8 +62,23 @@ class ShortConvolution(nn.Conv1d):
     def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None, mask: torch.Tensor | None = None,
                 cache: torch.Tensor | None = None, output_final_state: bool = False,
                 cu_seqlens: torch.LongTensor | None = None, **kwargs):
-        if cu_seqlens is not None:
-            raise NotImplementedError("fla_torch.ShortConvolution: cu_seqlens is not supported")
+        if cu_seqlens is not None:   # varlen packing (B == 1): run each segment with its own cache row
+            if x.shape[0] != 1:
+                raise ValueError("cu_seqlens requires batch size 1")
+            bounds = cu_seqlens.tolist()
+            ys, caches = [], []
+            for i in range(len(bounds) - 1):
+                seg = x[:, bounds[i]:bounds[i + 1]]
+                c = cache[i:i + 1] if cache is not None else None
+                y_i, c_i = self.forward(seg, residual=None if residual is None else residual[:, bounds[i]:bounds[i + 1]],
+                                        cache=c, output_final_state=output_final_state)
+                ys.append(y_i)
+                caches.append(c_i)
+            y = torch.cat(ys, dim=1)
+            new_cache = None
+            if output_final_state or cache is not None:
+                new_cache = cache if cache is not None else torch.cat(caches, dim=0)
+            return y, new_cache
         if mask is not None:
             x = x * mask.unsqueeze(-1).to(x.dtype)
         B, T, D = x.shape
@@ -222,8 +237,21 @@ def chunk_kda(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor
     chunk_size defaults to 16, or 32 when the gate is bounded (lower_bound set): every intra-chunk exponent then
     stays within +-(|lower_bound| * chunk_size / 2) <= 80 in float32.
     """
-    if cu_seqlens is not None:
-        raise NotImplementedError("fla_torch.chunk_kda: cu_seqlens is not supported")
+    if cu_seqlens is not None:   # varlen packing (B == 1): independent sequences, one state row each
+        if q.shape[0] != 1:
+            raise ValueError("cu_seqlens requires batch size 1")
+        bounds = cu_seqlens.tolist()
+        outs, states = [], []
+        for i in range(len(bounds) - 1):
+            sl = slice(bounds[i], bounds[i + 1])
+            o_i, s_i = chunk_kda(q[:, sl], k[:, sl], v[:, sl], g[:, sl], beta[:, sl], scale=scale,
+                                 initial_state=None if initial_state is None else initial_state[i:i + 1],
+                                 output_final_state=True, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                                 use_gate_in_kernel=use_gate_in_kernel, A_log=A_log, dt_bias=dt_bias,
+                                 safe_gate=safe_gate, lower_bound=lower_bound, chunk_size=chunk_size, mode=mode)
+            outs.append(o_i)
+            states.append(s_i)
+        return torch.cat(outs, dim=1), (torch.cat(states, dim=0) if output_final_state else None)
     if safe_gate and use_gate_in_kernel and lower_bound is None:
         raise ValueError("`lower_bound` must be specified when `safe_gate=True` and `use_gate_in_kernel=True`.")
     out_dtype = v.dtype
