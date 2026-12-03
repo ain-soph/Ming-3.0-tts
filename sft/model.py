@@ -59,7 +59,8 @@ def configure_training(network, config):
 
 
 class DenseSFT(nn.Module):
-    def __init__(self, network, model_dir, *, speaker_dropout=0.5, shape_bucket=0):
+    def __init__(self, network, model_dir, *, speaker_dropout=0.5, shape_bucket=0, batch_inputs=False,
+                 embed_bucket=256):
         super().__init__()
         self.network = network
         self.model_dir = model_dir
@@ -70,6 +71,14 @@ class DenseSFT(nn.Module):
         # DiT input) and are excluded from the loss, so the loss and gradients are unchanged up to reduction order
         # (the noise stream differs: x0/t are drawn for the padded row count).
         self.shape_bucket = int(shape_bucket)
+        # batch_inputs (opt-in): build the LLM input embeddings for the whole batch with ONE token-embedding call on
+        # the text ids (padded to a multiple of embed_bucket), ONE linear_proj_audio call on every reference and
+        # target patch (padded with zero patches to a multiple of shape_bucket, or 64), and one gather. Per-row calls
+        # give every row a new input shape; with trained token embeddings / aggregator (full fine-tuning) each new
+        # shape compiles a new forward+backward graph on torch MPS. Same values as the per-row path (each patch and
+        # token is independent), up to matmul reduction order.
+        self.batch_inputs = bool(batch_inputs)
+        self.embed_bucket = int(embed_bucket)
         if not 0 <= self.speaker_dropout <= 1:
             raise ValueError('speaker_dropout must be in [0, 1]')
         self.extractor = None
@@ -121,12 +130,92 @@ class DenseSFT(nn.Module):
             embedding = torch.zeros_like(embedding)
         return embedding
 
+    def _speaker_value(self, speaker):
+        value = self.network.spk_head(speaker)
+        # Match native condition dropout, including the projection bias.
+        return value.masked_fill(speaker.abs().lt(1e-9).all(), 0)
+
+    def _row_inputs(self, ids, speaker, speaker_slots, reference, reference_start, target, start):
+        net = self.network
+        patch = net.patch_size
+        embedding = net.get_input_embeddings()(torch.tensor(ids, device=self.device))
+        if speaker is not None:
+            embedding = embedding.clone()
+            embedding[speaker_slots[0]] = self._speaker_value(speaker).to(embedding.dtype)
+        if reference is not None:
+            projected = net.linear_proj_audio(reference.reshape(-1, patch, net.latent_dim))[:, 0]
+            embedding = embedding.clone()
+            embedding[reference_start:start] = projected.to(embedding.dtype)
+        projected = net.linear_proj_audio(target.reshape(-1, patch, net.latent_dim))[:, 0]
+        embedding = embedding.clone()
+        embedding[start:] = projected.to(embedding.dtype)
+        return embedding
+
+    def _batch_inputs(self, pending):
+        """[B, max_len, hidden] input embeddings for the batch, zero beyond each row (as pad_sequence)."""
+        net = self.network
+        patch, dim = net.patch_size, net.latent_dim
+        text_ids, chunks, speakers = [], [], []
+        layout = []   # per row: (length, text positions, [(first position, patch offset, count)], speaker slot)
+        n_patches = 0
+        for ids, speaker, speaker_slots, reference, reference_start, target, start in pending:
+            audio = []
+            if reference is not None:
+                chunk = reference.reshape(-1, patch, dim)
+                if chunk.size(0) != start - reference_start:
+                    raise ValueError('reference patches differ from the reference span')
+                audio.append((reference_start, n_patches, chunk.size(0)))
+                chunks.append(chunk)
+                n_patches += chunk.size(0)
+            chunk = target.reshape(-1, patch, dim)
+            audio.append((start, n_patches, chunk.size(0)))
+            chunks.append(chunk)
+            n_patches += chunk.size(0)
+            slot = None
+            if speaker is not None:
+                slot = (speaker_slots[0], len(speakers))
+                speakers.append(speaker)
+            covered = {p for first, _, count in audio for p in range(first, first + count)}
+            if slot is not None:
+                covered.add(slot[0])
+            text = [p for p in range(len(ids)) if p not in covered]
+            layout.append((len(ids), text, audio, slot, len(text_ids)))
+            text_ids += [ids[p] for p in text]
+        eb = max(1, self.embed_bucket)
+        n_text = len(text_ids)
+        text_ids += [0] * ((-n_text) % eb if n_text else eb)
+        tokens = net.get_input_embeddings()(torch.tensor(text_ids, device=self.device))
+        pq = self.shape_bucket if self.shape_bucket > 0 else 64
+        patches = torch.cat(chunks)
+        if n_patches % pq:
+            patches = F.pad(patches, (0, 0, 0, 0, 0, (-n_patches) % pq))
+        projected = net.linear_proj_audio(patches)[:, 0].to(tokens.dtype)
+        parts = [tokens, projected]
+        speaker_base = tokens.size(0) + projected.size(0)
+        if speakers:
+            parts.append(torch.stack([self._speaker_value(s) for s in speakers]).to(tokens.dtype))
+        zero = speaker_base + len(speakers)
+        parts.append(tokens.new_zeros(1, tokens.size(1)))
+        table = torch.cat(parts)
+        width = max(item[0] for item in layout)
+        if self.shape_bucket > 0:   # bucket the gather too (its backward is a scatter of this shape)
+            width += (-width) % self.shape_bucket
+        index = torch.full((len(layout), width), zero, dtype=torch.long)
+        for b, (length, text, audio, slot, text_offset) in enumerate(layout):
+            index[b, text] = torch.arange(text_offset, text_offset + len(text))
+            for first, offset, count in audio:
+                base = tokens.size(0) + offset
+                index[b, first:first + count] = torch.arange(base, base + count)
+            if slot is not None:
+                index[b, slot[0]] = speaker_base + slot[1]
+        return table[index.to(self.device)]
+
     def forward(self, rows):
         net = self.network
         patch, history_size = net.patch_size, net.history_patch_size
         if history_size < patch or history_size % patch:
             raise ValueError('history_patch_size must be a positive multiple of patch_size')
-        sequences, targets, histories, starts, counts, valid_masks = [], [], [], [], [], []
+        sequences, targets, histories, starts, counts, valid_masks, pending = [], [], [], [], [], [], []
         for row in rows:
             target = self.encode(row['_waveform'])
             valid_length = target.size(0)
@@ -145,22 +234,12 @@ class DenseSFT(nn.Module):
             ids += [net.tokenizer.convert_tokens_to_ids(prompt_contract.AUDIO_PATCH)] * n
             if len(ids) != start + row['_steps']:
                 raise ValueError(f'{row["_id"]}: actual audio length differs from the indexed length')
-            embedding = net.get_input_embeddings()(torch.tensor(ids, device=self.device))
             speaker = self.speaker(row)
-            if speaker is not None:
-                value = net.spk_head(speaker)
-                # Match native condition dropout, including the projection bias.
-                value = value.masked_fill(speaker.abs().lt(1e-9).all(), 0)
-                embedding = embedding.clone()
-                embedding[speaker_slots[0]] = value.to(embedding.dtype)
-            if reference is not None:
-                projected = net.linear_proj_audio(reference.reshape(-1, patch, net.latent_dim))[:, 0]
-                embedding = embedding.clone()
-                embedding[reference_start:start] = projected.to(embedding.dtype)
-            projected = net.linear_proj_audio(target.reshape(-1, patch, net.latent_dim))[:, 0]
-            embedding = embedding.clone()
-            embedding[start:] = projected.to(embedding.dtype)
-            sequences.append(embedding)
+            if self.batch_inputs:
+                pending.append((ids, speaker, speaker_slots, reference, reference_start, target, start))
+            else:
+                sequences.append(self._row_inputs(ids, speaker, speaker_slots, reference, reference_start, target,
+                                                  start))
             targets.append(target.reshape(n, patch, net.latent_dim))
             history = target.new_zeros(history_size, net.latent_dim)
             if reference is not None:
@@ -171,9 +250,13 @@ class DenseSFT(nn.Module):
             valid_masks.append(torch.arange(target.size(0), device=self.device).lt(valid_length).reshape(n, patch))
             starts.append(start)
             counts.append(n)
-        lengths = torch.tensor([len(s) for s in sequences], device=self.device)
-        inputs = pad_sequence(sequences, batch_first=True)
         q = self.shape_bucket
+        if self.batch_inputs:
+            lengths = torch.tensor([len(item[0]) for item in pending], device=self.device)
+            inputs = self._batch_inputs(pending)
+        else:
+            lengths = torch.tensor([len(s) for s in sequences], device=self.device)
+            inputs = pad_sequence(sequences, batch_first=True)
         if q > 0 and inputs.size(1) % q:
             inputs = F.pad(inputs, (0, 0, 0, (-inputs.size(1)) % q))
         mask = torch.arange(inputs.size(1), device=self.device)[None] < lengths[:, None]

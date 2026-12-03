@@ -8,7 +8,10 @@
 > - MoE `train_moe_sorted`: sort+slice training path, bitwise equal to the mask loop.
 > - `sft/model.py` `DenseSFT(shape_bucket=64)` + `fm/CFM.py` `loss_rows`: bounded input shapes for the MPS graph cache
 >   (the per-shape cache otherwise grows without bound); loss and gradients unchanged up to fp32 reduction order.
-> Tests: `MING_FLA_BACKEND=torch python -m pytest ming_tiny/tests`.
+> - `sft/model.py` `DenseSFT(batch_inputs=True, embed_bucket=256)`: one token-embedding call and one `linear_proj_audio`
+>   call per batch (bucketed) instead of one per row, so full fine-tuning (trained embeddings) does not compile a new
+>   backward graph per row length; same inputs and gradients as the per-row path (float64-exact).
+> Tests: `MING_FLA_BACKEND=torch python -m pytest ming_tiny/tests`; `python sft/tests/test_batch_inputs.py`.
 
 <h1 align="center">
   <img src="./figures/ant-bailing.png" width="60" alt="Ming-3.0-tts Logo" align="middle" />
