@@ -119,6 +119,45 @@ def apply_bf16_storage(model: nn.Module, model_dir: str, *, verify: bool = True,
     return stats
 
 
+def restore_fp32_buffers(model: nn.Module, model_dir: str) -> list:
+    """Safeguard: floating buffers that are NOT in the checkpoint are computed in __init__; if a model computed one
+    under the torch_dtype=bf16 default dtype, a later .float() would keep the bf16 rounding. Rebuild them in fp32
+    exactly as an fp32 from_pretrained would: a parameter-less fp32 skeleton of the same class/config (params on
+    meta, buffers real, no weight init; ~2 s), then copy those buffers over. Returns the names replaced.
+    For Ming-3.0-tts-tiny all 56 such buffers (rotary inv_freq, ...) are already fp32 and bit-identical, so this
+    changes no values there (the iSTFT window is a checkpoint tensor and is loaded from it)."""
+    import copy
+    from accelerate import init_empty_weights
+    from transformers.modeling_utils import no_init_weights
+
+    in_ckpt = set(checkpoint_dtypes(model_dir))
+    want = [n for n, b in model.named_buffers() if b.is_floating_point() and n not in in_ckpt]
+    if not want:
+        return []
+    cls = type(model)
+    cfg = copy.deepcopy(model.config)
+    dtype_orig = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float32)
+    try:
+        with no_init_weights(), init_empty_weights():
+            ref = cls(cfg)
+    finally:
+        torch.set_default_dtype(dtype_orig)
+    ref_bufs = dict(ref.named_buffers())
+    mods = dict(model.named_modules())
+    done = []
+    for n in want:
+        r = ref_bufs.get(n)
+        if r is None or r.device.type == "meta":
+            continue
+        mod_name, _, leaf = n.rpartition(".")
+        mod = mods[mod_name]
+        old = mod._buffers[leaf]
+        mod._buffers[leaf] = r.detach().to(device=old.device, dtype=torch.float32).clone()
+        done.append(n)
+    return done
+
+
 @contextlib.contextmanager
 def bf16_storage_loading(exclude_prefixes=()):
     """While active, LingV3TTSForConditionalGeneration.from_pretrained loads in bf16 storage / fp32 compute."""
@@ -130,6 +169,7 @@ def bf16_storage_loading(exclude_prefixes=()):
         kwargs["torch_dtype"] = torch.bfloat16
         model = orig(cls, model_dir, *args, **kwargs)
         model._ming_storage_stats = apply_bf16_storage(model, str(model_dir), exclude_prefixes=exclude_prefixes)
+        model._ming_storage_stats["fp32_rebuilt_buffers"] = restore_fp32_buffers(model, str(model_dir))
         return model
 
     M.from_pretrained = classmethod(patched)
