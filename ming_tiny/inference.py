@@ -80,7 +80,12 @@ def load_prompt_waveform(path: str, target_sample_rate: int = 16000):
     # Match infer_lingv3_tts.py exactly.  The dispatcher default and
     # functional resampler can differ by a few float32 ulps from this path;
     # that difference can survive CampPlus and perturb an autoregressive run.
-    waveform, sample_rate = torchaudio.load(path, backend="soundfile")
+    # torchaudio>=2.9 routes load/save through torchcodec; read with soundfile directly
+    # (same decoder as torchaudio's soundfile backend: float32 samples, [channels, samples]).
+    import soundfile as _sf
+
+    _data, sample_rate = _sf.read(path, dtype="float32", always_2d=True)
+    waveform = torch.from_numpy(_data.T.copy())
     if waveform.ndim != 2:
         raise ValueError(
             f"Expected [channels, samples] waveform, got {waveform.shape}"
@@ -724,4 +729,6 @@ def save_waveform(
             f"Cannot save waveform with shape {tuple(waveform.shape)}"
         )
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    torchaudio.save(path, waveform, sample_rate)
+    import soundfile as _sf
+
+    _sf.write(path, waveform.detach().float().cpu().numpy().T, sample_rate, subtype="FLOAT")

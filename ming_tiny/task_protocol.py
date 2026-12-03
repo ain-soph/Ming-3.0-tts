@@ -318,7 +318,7 @@ def validate_release_bundle(
         )
 
 
-def validate_release_engine(engine) -> None:
+def validate_release_engine(engine, *, allow_fp32: bool = False) -> None:
     """Fail closed unless an engine matches the released checkpoint contract."""
 
     configure_release_environment()
@@ -340,8 +340,9 @@ def validate_release_engine(engine) -> None:
         raise RuntimeError("Ming-3.0-tts-tiny requires moe_backend=loop")
     if getattr(engine, "runtime_state_dtype", None) != "stable_fp32":
         raise RuntimeError("Ming-3.0-tts-tiny requires runtime_state_dtype=stable_fp32")
-    if str(getattr(engine, "dtype", None)) != "torch.bfloat16":
-        raise RuntimeError("Ming-3.0-tts-tiny requires dtype=bf16")
+    allowed = {"torch.bfloat16", "torch.float32"} if allow_fp32 else {"torch.bfloat16"}
+    if str(getattr(engine, "dtype", None)) not in allowed:
+        raise RuntimeError("Ming-3.0-tts-tiny requires dtype=bf16 (or fp32 when allowed)")
     if os.path.realpath(getattr(engine, "model_dir", "")) != os.path.realpath(
         getattr(engine, "tokenizer_dir", "")
     ):

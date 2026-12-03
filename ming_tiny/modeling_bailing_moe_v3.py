@@ -132,19 +132,26 @@ except Exception:  # noqa: BLE001 - atorch not installed / importable
 # fla-core backs the Kimi-Delta linear-attention layers. Checkpoints whose
 # layers are all `attention` never touch it, so import it optionally and only
 # demand it where a KDA layer is actually built.
+# MING_FLA_BACKEND: "auto" (fla-core if importable, else the pure-torch fallback), "fla", or "torch".
+# The torch fallback (ming_tiny/fla_torch.py) runs the same math on MPS/CPU/CUDA without Triton.
+FLA_BACKEND = os.environ.get("MING_FLA_BACKEND", "auto").strip().lower()
 try:
+    if FLA_BACKEND == "torch":
+        raise ImportError("MING_FLA_BACKEND=torch")
     from fla.modules import FusedRMSNormGated, ShortConvolution
     from fla.ops.kda import chunk_kda, fused_recurrent_kda
     from fla.utils import tensor_cache
 
     _FLA_AVAILABLE = True
 except ImportError:
-    FusedRMSNormGated = ShortConvolution = chunk_kda = fused_recurrent_kda = None
-    _FLA_AVAILABLE = False
+    if FLA_BACKEND == "fla":
+        raise
+    from .fla_torch import (  # noqa: F401
+        FusedRMSNormGated, ShortConvolution, chunk_kda, fused_recurrent_kda, tensor_cache,
+    )
 
-    def tensor_cache(fn):
-        # fla's version only memoizes; dropping it costs speed, not results.
-        return fn
+    FLA_BACKEND = "torch"
+    _FLA_AVAILABLE = True
 
 
 def _require_fla():

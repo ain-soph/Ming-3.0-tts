@@ -120,11 +120,19 @@ class MingTinyTTS:
         moe_backend: str = "auto",
         runtime_state_dtype: str = "auto",
         text_normalization: bool = True,
+        weight_storage: str = "native",
     ) -> "MingTinyTTS":
         """Load a local checkpoint directory or a Hugging Face repo id."""
 
-        if dtype != "bf16":
-            raise ValueError("Ming-3.0-tts-tiny public runtime requires dtype='bf16'")
+        # ain-soph serving fork: dtype="fp32" computes in float32 (exact upcast of the released weights);
+        # weight_storage="bf16" keeps frozen BF16-released Linear weights in bf16 and upcasts them per call
+        # (bitwise-identical outputs, half the memory; see ming_tiny/storage.py).
+        if dtype not in {"bf16", "fp32"}:
+            raise ValueError("Ming-3.0-tts-tiny runtime supports dtype='bf16' (release) or 'fp32'")
+        if weight_storage not in {"native", "bf16"}:
+            raise ValueError("weight_storage must be 'native' or 'bf16'")
+        if weight_storage == "bf16" and dtype != "fp32":
+            raise ValueError("weight_storage='bf16' is only meaningful with dtype='fp32'")
         if moe_backend not in {"auto", "loop"}:
             raise ValueError(
                 "Ming-3.0-tts-tiny public runtime requires moe_backend='auto' or 'loop'"
@@ -140,14 +148,19 @@ class MingTinyTTS:
         validate_release_bundle(model_dir)
         from .inference import MingTinyEngine
 
-        engine = MingTinyEngine(
-            model_dir,
-            device=device,
-            dtype=dtype,
-            moe_backend=moe_backend,
-            runtime_state_dtype=runtime_state_dtype,
-        )
-        validate_release_engine(engine)
+        import contextlib
+
+        from .storage import bf16_storage_loading
+
+        with (bf16_storage_loading() if weight_storage == "bf16" else contextlib.nullcontext()):
+            engine = MingTinyEngine(
+                model_dir,
+                device=device,
+                dtype=dtype,
+                moe_backend=moe_backend,
+                runtime_state_dtype=runtime_state_dtype,
+            )
+        validate_release_engine(engine, allow_fp32=(dtype == "fp32"))
         return cls(engine, text_normalization=text_normalization)
 
     def generate(
@@ -280,12 +293,11 @@ class MingTinyTTS:
                     output.waveform = trim_trailing_silence(output.waveform, self.sample_rate)
                 outputs.append(output)
                 if reference_first and index == 0:
-                    import torchaudio
+                    import soundfile as _sf
 
                     reference_path = os.path.join(temporary_dir, "first_fragment.wav")
-                    waveform = output.waveform.detach().float().cpu().reshape(1, -1)
-                    torchaudio.save(reference_path, waveform, self.sample_rate,
-                                    encoding="PCM_F", bits_per_sample=32)
+                    waveform = output.waveform.detach().float().cpu().reshape(-1)
+                    _sf.write(reference_path, waveform.numpy(), self.sample_rate, subtype="FLOAT")
                     fragment_request = replace(
                         request, prompt_wav=reference_path, prompt_text=fragment,
                         conditioning="prompt_latent",
