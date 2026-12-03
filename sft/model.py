@@ -59,11 +59,17 @@ def configure_training(network, config):
 
 
 class DenseSFT(nn.Module):
-    def __init__(self, network, model_dir, *, speaker_dropout=0.5):
+    def __init__(self, network, model_dir, *, speaker_dropout=0.5, shape_bucket=0):
         super().__init__()
         self.network = network
         self.model_dir = model_dir
         self.speaker_dropout = float(speaker_dropout)
+        # shape_bucket > 0 (opt-in, e.g. 64): pad the LLM sequence length, the flow-head row count and the stop-head
+        # length up to multiples of it, so backends that cache compiled graphs per input shape (torch MPS) see a
+        # bounded set of shapes. Padded LLM/stop positions are masked; padded flow rows duplicate real rows (a valid
+        # DiT input) and are excluded from the loss, so the loss and gradients are unchanged up to reduction order
+        # (the noise stream differs: x0/t are drawn for the padded row count).
+        self.shape_bucket = int(shape_bucket)
         if not 0 <= self.speaker_dropout <= 1:
             raise ValueError('speaker_dropout must be in [0, 1]')
         self.extractor = None
@@ -167,6 +173,9 @@ class DenseSFT(nn.Module):
             counts.append(n)
         lengths = torch.tensor([len(s) for s in sequences], device=self.device)
         inputs = pad_sequence(sequences, batch_first=True)
+        q = self.shape_bucket
+        if q > 0 and inputs.size(1) % q:
+            inputs = F.pad(inputs, (0, 0, 0, (-inputs.size(1)) % q))
         mask = torch.arange(inputs.size(1), device=self.device)[None] < lengths[:, None]
         position_ids = mask.long().cumsum(-1).sub(1).masked_fill(~mask, 0)
         llm = net.model.get_base_model() if hasattr(net.model, 'get_base_model') else net.model
@@ -176,13 +185,25 @@ class DenseSFT(nn.Module):
         hidden = output.last_hidden_state
         conditions = torch.cat([hidden[i, start-1:start-1+n]
                                 for i, (start, n) in enumerate(zip(starts, counts))])[:, None]
+        flow_target, flow_history, flow_mask = torch.cat(targets), torch.cat(histories), torch.cat(valid_masks)
+        flow_kwargs = {}
+        rows = conditions.size(0)
+        if q > 0 and rows % q:
+            pad = torch.arange((-rows) % q, device=self.device) % rows
+            conditions = torch.cat([conditions, conditions[pad]])
+            flow_target = torch.cat([flow_target, flow_target[pad]])
+            flow_history = torch.cat([flow_history, flow_history[pad]])
+            flow_mask = torch.cat([flow_mask, flow_mask[pad]])
+            flow_kwargs['loss_rows'] = rows
         flow_sum, flow_count = net.flowloss.cfm(
-            cond=conditions, target=torch.cat(targets), latent_history=torch.cat(histories),
-            mask=torch.cat(valid_masks), patch_size=patch, reduction='sum_and_count')
+            cond=conditions, target=flow_target, latent_history=flow_history,
+            mask=flow_mask, patch_size=patch, reduction='sum_and_count', **flow_kwargs)
         # Native stop targets include <audio> (or the final reference frame),
         # ignore the three pre-terminal positions, and stop after the last input.
         stop_hidden = pad_sequence([hidden[i, start-1:start+n]
                                     for i, (start, n) in enumerate(zip(starts, counts))], batch_first=True)
+        if q > 0 and stop_hidden.size(1) % q:   # padded positions keep label -100
+            stop_hidden = F.pad(stop_hidden, (0, 0, 0, (-stop_hidden.size(1)) % q))
         labels = torch.full(stop_hidden.shape[:2], -100, device=self.device, dtype=torch.long)
         for i, n in enumerate(counts):
             labels[i, :n+1] = 0

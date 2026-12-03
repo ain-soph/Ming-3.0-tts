@@ -39,7 +39,9 @@ class CFM(nn.Module):
         mask,
         patch_size,
         reduction="mean",
+        loss_rows=None,
     ):
+        """loss_rows (opt-in): only the first loss_rows rows enter the loss; the rest are shape padding."""
         x1 = target
         batch, dtype = x1.shape[0], x1.dtype
         x0 = torch.randn_like(x1)
@@ -54,6 +56,8 @@ class CFM(nn.Module):
 
         loss = F.mse_loss(pred.float(), flow.float(), reduction="none")
         mask = (mask == 1)
+        if loss_rows is not None:
+            loss, mask = loss[:loss_rows], mask[:loss_rows]
         loss = loss[mask]
 
         if reduction == "sum_and_count":
