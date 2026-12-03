@@ -60,7 +60,8 @@ def _upcast_linear_forward(self, x):
     if x.dtype in (torch.bfloat16, torch.float16):
         x = x.float()
     b = None if self.bias is None else self.bias.to(x.dtype)
-    if torch.is_grad_enabled() and x.requires_grad and not self.weight.requires_grad:
+    if torch.is_grad_enabled() and x.requires_grad and not self.weight.requires_grad and \
+            (b is None or not b.requires_grad):
         return _UpcastLinearFn.apply(x, self.weight, b)
     return F.linear(x, self.weight.to(x.dtype), b)
 
@@ -119,7 +120,7 @@ def apply_bf16_storage(model: nn.Module, model_dir: str, *, verify: bool = True,
 
 
 @contextlib.contextmanager
-def bf16_storage_loading():
+def bf16_storage_loading(exclude_prefixes=()):
     """While active, LingV3TTSForConditionalGeneration.from_pretrained loads in bf16 storage / fp32 compute."""
     from .modeling_lingv3_tts import LingV3TTSForConditionalGeneration as M
 
@@ -128,7 +129,7 @@ def bf16_storage_loading():
     def patched(cls, model_dir, *args, **kwargs):
         kwargs["torch_dtype"] = torch.bfloat16
         model = orig(cls, model_dir, *args, **kwargs)
-        model._ming_storage_stats = apply_bf16_storage(model, str(model_dir))
+        model._ming_storage_stats = apply_bf16_storage(model, str(model_dir), exclude_prefixes=exclude_prefixes)
         return model
 
     M.from_pretrained = classmethod(patched)
